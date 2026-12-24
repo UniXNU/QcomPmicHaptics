@@ -22,6 +22,9 @@ extern "C" {
 // [5] is_hv | clamp_5v << 1 | fault << 8, [6] taps_ok, [7] pulses_ok, [8] errors, [9] last_rc
 extern "C" { volatile int32_t native_haptics_stats[10]; }
 extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms);
+extern "C" int native_ioa2_audio_publish_actuator_ops(const void *ops,
+                                                      bool publish_ahs_ready,
+                                                      const char *manufacturer) __attribute__((weak_import));
 
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kCnfg = 0xc42d000;
@@ -123,7 +126,9 @@ void fail(int step, int rc) {
 
 void workerThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-haptics");
-    IOSleep(18000);
+    // SPMI Arbiter v7 MMIO (0xc400000) is initialized by UEFI; 500 ms ensures IOKit
+    // platform nub is ready while finishing well before VirtualAudio loads (~5.4 s).
+    IOSleep(500);
 
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000)) { fail(1, -12); return; }
@@ -162,6 +167,15 @@ void workerThread(void *, wait_result_t) {
     printf("[fuxi-haptics] PM8550B HAP525_HV ready: apid=(%d,%d,%d) rev=(%u.%u,ptn=%u,hbst=%#x) f0=%uHz T=%uus hv=%u clamp5v=%u fault=%#x\n",
            gApid[0], gApid[1], gApid[2], gDev.cfg_rev2, gDev.cfg_rev1, gDev.ptn_rev2,
            gDev.hbst_rev, gDev.lra_f0_hz, gDev.lra_period_us, gDev.is_hv, gDev.clamp_5v, gDev.last_fault);
+
+    // Publish Actuator ('pact') and AHSFirmwareReadyNotifier IOService immediately so
+    // VirtualAudio discovers 'pact' within its 8 s startup window and HapticServerManager
+    // unblocks Haptic 2.0 Engine initialization without waiting for ADSP bring-up.
+    if (native_ioa2_audio_publish_actuator_ops) {
+        const int pub_rc = native_ioa2_audio_publish_actuator_ops(
+            qcom_pmic_haptics_actuator_ops(), true, "Apple");
+        printf("[fuxi-haptics] early actuator publish rc=%d\n", pub_rc);
+    }
 
     if (gMode >= 2) {
         fuxi_hap_diag_t pre = {}, mid = {};

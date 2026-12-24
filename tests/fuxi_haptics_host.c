@@ -58,6 +58,26 @@ static void mock_sleep_us(void *ctx, uint32_t us) {
     m->total_sleep_us += us;
 }
 
+typedef struct {
+    int ready;
+    uint32_t calls;
+    uint32_t last_amp;
+    uint32_t last_dur_ms;
+} MockSink;
+
+static int mock_sink_is_ready(void *ctx) {
+    const MockSink *s = (const MockSink *)ctx;
+    return s && s->ready ? 1 : 0;
+}
+
+static int mock_sink_set_stream(void *ctx, uint32_t amp, uint32_t duration_ms) {
+    MockSink *s = (MockSink *)ctx;
+    s->calls++;
+    s->last_amp = amp;
+    s->last_dur_ms = duration_ms;
+    return 0;
+}
+
 static void init_mock(MockPm8550b *m, fuxi_hap_dev_t *d) {
     memset(m, 0, sizeof *m);
     memset(d, 0, sizeof *d);
@@ -225,6 +245,36 @@ int main(void) {
     ops.enqueue_sample(ops.ctx, 0u);
     CHECK(d.streaming == 0u && m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_EN_CTL] == 0u,
           "zero amplitude stops stream cleanly");
+
+    /* 9. Sink-backed actuator bridge (used by FuxiHapticsProbe early publish). */
+    MockSink sink;
+    memset(&sink, 0, sizeof sink);
+    QcomPmicHapticsActuator sink_act;
+    qcom_pmic_haptics_actuator_init_sink(&sink_act, mock_sink_is_ready, mock_sink_set_stream, &sink, 0u);
+    QcomPmicHapticsActuatorOps sink_ops = qcom_pmic_haptics_actuator_make_ops(&sink_act);
+    CHECK(sink_ops.start(NULL) == -22, "sink actuator start rejects NULL ctx with -EINVAL");
+    CHECK(sink_ops.start(sink_ops.ctx) == -19 && sink_act.started == 0u,
+          "sink actuator start returns -19 before hardware ready");
+    sink.ready = 1;
+    CHECK(sink_ops.start(sink_ops.ctx) == 0 && sink_act.started == 1u && sink_act.cancelled == 0u,
+          "sink actuator start succeeds immediately once is_ready is true");
+    sink_ops.enqueue_sample(sink_ops.ctx, 0x60u);
+    CHECK(sink.calls == 1u && sink.last_amp == 0x60u && sink.last_dur_ms == QCOM_HAP_ACTUATOR_DEFAULT_HOLD_MS,
+          "sink actuator enqueue forwards amplitude and default hold_ms");
+    sink_ops.enqueue_sample(sink_ops.ctx, 0xFFu);
+    CHECK(sink.calls == 2u && sink.last_amp == 0x7Fu,
+          "sink actuator enqueue clamps >0x7F to 0x7F");
+    sink_ops.cancel(sink_ops.ctx);
+    CHECK(sink.calls == 3u && sink.last_amp == 0u && sink.last_dur_ms == 0u && sink_act.cancelled == 1u,
+          "sink actuator cancel stops stream and latches cancelled");
+    sink_ops.enqueue_sample(sink_ops.ctx, 0x30u);
+    CHECK(sink.calls == 3u && sink_act.samples_dropped == 1u,
+          "sink actuator drops samples while cancelled");
+    sink_ops.reset_cancel(sink_ops.ctx);
+    sink_ops.enqueue_sample(sink_ops.ctx, 0x30u);
+    CHECK(sink.calls == 4u && sink.last_amp == 0x30u && sink.last_dur_ms == QCOM_HAP_ACTUATOR_DEFAULT_HOLD_MS,
+          "sink actuator resumes cleanly after reset_cancel");
+    CHECK(sink_ops.start(sink_ops.ctx) == 0, "sink actuator start is safely idempotent when ready");
 
     if (g_fails) {
         fprintf(stderr, "fuxi_haptics_host: %u/%u FAILED\n", g_fails, g_checks);
